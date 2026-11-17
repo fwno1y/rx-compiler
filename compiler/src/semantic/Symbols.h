@@ -13,7 +13,7 @@ namespace rx::sema {
             Local, // 变量
             Param, // 参数
             Const, // 常量
-            Function, // 函数
+            Function,     // 函数
             Builtin, // 内建
         };
         Kind kind = Kind::Local;
@@ -117,9 +117,9 @@ namespace rx::sema {
         }
 
     private:
-        std::unordered_map<std::string, StructInfo> structs_;
-        std::unordered_map<std::string, Symbol> globals_;
-        std::vector<std::unordered_map<std::string, Symbol>> scopes_;
+        std::unordered_map<std::string, StructInfo> structs_; // 全局结构体表
+        std::unordered_map<std::string, Symbol> globals_; // 全局符号表
+        std::vector<std::unordered_map<std::string, Symbol>> scopes_; // 局部作用域表
     };
 
 }

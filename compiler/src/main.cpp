@@ -111,10 +111,10 @@ int main(int argc, char** argv) {
                 std::cerr << "cannot write " << opt.output << "\n";
                 return 1;
             }
-            rx::ir::IrGen gen(out);
+            rx::ir::IrGen gen(out, sema);
             gen.emitCrate(crate);
         } else {
-            rx::ir::IrGen gen(std::cout);
+            rx::ir::IrGen gen(std::cout, sema);
             gen.emitCrate(crate);
         }
         return 0;
