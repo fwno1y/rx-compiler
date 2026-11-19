@@ -25,6 +25,31 @@ namespace rx::ir {
             std::string addr;  // 局部变量 alloca 地址
             sema::TyPtr ty; // 变量类型
         };
+        // 一个“可读写的位置”，例如局部变量、*p、以后 a[i]、s.x。
+        struct Place {
+            std::string addr; // 指向该位置的指针
+            sema::TyPtr ty; // 该位置里存的类型
+        };
+        // 当前正在生成的一个循环。
+        // break/continue 需要知道跳到哪个基本块，loop 还需要知道 break 值存到哪里
+        struct LoopCtx {
+            std::string breakLabel; // break 的目标块
+            std::string continueLabel; // continue 的目标块
+            sema::TyPtr ty; // loop 表达式的结果类型
+            std::string resultSlot; // break value 的 alloca；空表示 ()
+        };
+
+        int slot_ = 0; // 生成唯一的局部 alloca 名字
+        std::string freshSlot() {
+            return "%s" + std::to_string(slot_++);
+        }
+        int label_ = 0; // 生成唯一的基本块标签。
+        std::string freshLabel(const std::string& base) {
+            return base + std::to_string(label_++);
+        }
+        // 循环上下文栈。
+        // 内层 loop 在栈顶，所以 break/continue 总是绑定最近的循环。
+        std::vector<LoopCtx> loops_;
 
         std::ostream& out_; // IR 文本输出流
         const sema::Sema& sema_; // 语义分析结果（只读引用）
@@ -61,6 +86,26 @@ namespace rx::ir {
         Value emitCast(const ast::Cast& c);
         Value emitCall(const ast::Call& c);
         Value emitReturn(const ast::Return& r);
+        // 生成一个块；createsScope=false 用于函数最外层块
+        // 返回值是块的尾表达式值；如果块中途 return/break，返回值可能是 ()
+        Value emitBlock(const ast::Block& b, bool createsScope);
+        // 求一个表达式的“地址”，用于赋值/取引用/解引用
+        Place emitPlace(const ast::Expr& e);
+        // 赋值和复合赋值
+        Value emitAssign(const ast::Assign& a);
+        // 控制流
+        Value emitIf(const ast::If& n);
+        Value emitLoop(const ast::Loop& n);
+        Value emitWhile(const ast::While& n);
+        Value emitBreak(const ast::Break& n);
+        Value emitContinue(const ast::Continue& n);
+        // 短路逻辑 && / ||
+        Value emitLogical(const ast::Binary& b);
+        // 真正生成二元指令；emitBinary 负责求值和分派，emitBinaryOp 负责发指令
+        Value emitBinaryOp(ast::BinaryOp op, Value l, Value r, sema::TyPtr resultTy);
+        // 如果值是引用，自动 load 出标量值
+        // 例如 (x += &2) 中右值是 &i32，需要 load 成 i32 才能加法
+        Value scalarize(Value v);
         // 辅助函数
         void emitReturnValue(const Value& v);
         void emitPrint(const std::string& fmt, const std::string& value);
