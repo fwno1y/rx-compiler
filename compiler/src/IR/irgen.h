@@ -4,6 +4,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <unordered_set>
 
 #include "ast/AST.h"
 #include "semantic/Sema.h"
@@ -50,6 +51,8 @@ namespace rx::ir {
         // 循环上下文栈。
         // 内层 loop 在栈顶，所以 break/continue 总是绑定最近的循环。
         std::vector<LoopCtx> loops_;
+        // 已经输出过定义的 struct，避免重复定义
+        std::unordered_set<std::string> emittedStructs_;
 
         std::ostream& out_; // IR 文本输出流
         const sema::Sema& sema_; // 语义分析结果（只读引用）
@@ -106,6 +109,20 @@ namespace rx::ir {
         // 如果值是引用，自动 load 出标量值
         // 例如 (x += &2) 中右值是 &i32，需要 load 成 i32 才能加法
         Value scalarize(Value v);
+        // 输出所有 struct 类型定义。
+        void emitStructTypes();
+        // 输出单个 struct 类型定义；会先输出它依赖的内联 struct。
+        void emitStructType(const std::string& name);
+        // struct 字段中通过 Array/Struct 内联依赖到的 struct。
+        // Ref/Box/Vec 是间接存储，不会形成内联布局依赖。
+        void emitInlineStructDeps(const sema::TyPtr& t);
+        // 求一个“可用于字段访问的基地址”。
+        // 如果表达式不是位置，会先 spill 到临时 alloca；
+        // 如果是 Ref/Box，会逐层 load 出真正指向的对象地址。
+        Place emitBasePlace(const ast::Expr& e);
+        // struct 字面量和字段读取。
+        Value emitStructLit(const ast::StructLit& n);
+        Value emitField(const ast::Field& n);
         // 辅助函数
         void emitReturnValue(const Value& v);
         void emitPrint(const std::string& fmt, const std::string& value);

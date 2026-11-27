@@ -2,25 +2,40 @@
 #include <algorithm>
 #include <cctype>
 #include <string>
+#include <cstdlib>
 
 namespace rx::ir {
     namespace {
-        // 解析十进制整数字面量；后缀（i32/u32/isize/usize）忽略。
         long long intValue(const std::string& text) {
-            std::size_t end = 0;
-            while (end < text.size() && (std::isdigit(static_cast<unsigned char>(text[end])) || text[end] == '_')) {
+            std::string s = text;
+            s.erase(std::remove(s.begin(), s.end(), '_'), s.end());
+            int base = 10;
+            std::size_t i = 0;
+            if (s.size() >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+                base = 16;
+                i = 2;
+            } else if (s.size() >= 2 && s[0] == '0' && (s[1] == 'o' || s[1] == 'O')) {
+                base = 8;
+                i = 2;
+            } else if (s.size() >= 2 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) {
+                base = 2;
+                i = 2;
+            }
+            auto valid = [base](char c) {
+                if (base == 16) return std::isxdigit(static_cast<unsigned char>(c)) != 0;
+                if (base == 8)  return c >= '0' && c <= '7';
+                if (base == 2)  return c == '0' || c == '1';
+                return c >= '0' && c <= '9';
+            };
+            std::size_t end = i;
+            while (end < s.size() && valid(s[end])) {
                 ++end;
             }
-            std::string digits = text.substr(0, end);
-            digits.erase(std::remove(digits.begin(), digits.end(), '_'), digits.end());
-            if (digits.empty()) {
+            if (end == i) {
                 return 0;
             }
-            try {
-                return std::stoll(digits);
-            } catch (...) {
-                return 0;
-            }
+            std::string digits = s.substr(i, end - i);
+            return std::strtoll(digits.c_str(), nullptr, base);
         }
     }
     // 类型辅助
@@ -32,8 +47,16 @@ namespace rx::ir {
             case sema::Ty::Kind::Unit: return "void";
             case sema::Ty::Kind::Bool: return "i1";
             case sema::Ty::Kind::Ref:
-            case sema::Ty::Kind::Box:  return "ptr";
-            default: return "i32";
+            case sema::Ty::Kind::Box: return "ptr";
+            case sema::Ty::Kind::Array: return "[" + std::to_string(ty->len) + " x " + llvmType(ty->element) + "]";
+            case sema::Ty::Kind::Struct: return "%struct." + ty->name;
+            case sema::Ty::Kind::Vec: return "ptr";
+            case sema::Ty::Kind::Fn: return "ptr";
+            case sema::Ty::Kind::Int:
+            case sema::Ty::Kind::Never:
+            case sema::Ty::Kind::Error:
+            default:
+                return "i32";
         }
     }
 
@@ -58,6 +81,9 @@ namespace rx::ir {
         // REIMU 提供 C libc
         line("declare i32 @printf(ptr, ...)");
         line("declare i32 @scanf(ptr, ...)");
+        line("");
+        // 结构体类型必须在任何函数定义之前出现
+        emitStructTypes();
         line("");
 
         for (auto& item : crate.items) {
@@ -101,8 +127,7 @@ namespace rx::ir {
             params += llvmType(pty) + " %a" + std::to_string(i);
         }
 
-        line("define " + llvmType(curReturn_) + " @rx_" + fn.name +
-             "(" + params + ") {");
+        line("define " + llvmType(curReturn_) + " @rx_" + fn.name + "(" + params + ") {");
         line("entry:");
 
         for (std::size_t i = 0; i < fn.params.params.size(); ++i) {
@@ -130,7 +155,7 @@ namespace rx::ir {
             } else {
                 // 这里只是保证生成的 IR 有终结指令。
                 std::string ty = llvmType(curReturn_);
-                std::string val = (ty == "i1") ? "false" : "0";
+                std::string val = (ty == "i1") ? "false" : (ty == "ptr") ? "null" : "0";
                 line("  ret " + ty + " " + val);;
             }
         }
@@ -188,6 +213,8 @@ namespace rx::ir {
         if (auto* n = dynamic_cast<const ast::While*>(&e)) return emitWhile(*n);
         if (auto* n = dynamic_cast<const ast::Break*>(&e)) return emitBreak(*n);
         if (auto* n = dynamic_cast<const ast::Continue*>(&e)) return emitContinue(*n);
+        if (auto* n = dynamic_cast<const ast::Field*>(&e)) return emitField(*n);
+        if (auto* n = dynamic_cast<const ast::StructLit*>(&e)) return emitStructLit(*n);
         if (dynamic_cast<const ast::UnitExpr*>(&e)) return {"", sema::tyUnit()};
         return {"0", sema::tyInt("i32")};
     }
@@ -206,7 +233,14 @@ namespace rx::ir {
         }
         Local* local = lookupLocal(p.segments[0].ident.text);
         if (!local) {
-            return {"0", sema::tyInt("i32")};
+            sema::TyPtr ty = sema_.exprTypes().at(&p);
+            if (ty && (ty->kind == sema::Ty::Kind::Ref || ty->kind == sema::Ty::Kind::Box)) {
+                return {"null", ty};
+            }
+            if (ty && ty->kind == sema::Ty::Kind::Bool) {
+                return {"false", ty};
+            }
+            return {"0", ty};
         }
         std::string t = tmp();
         line("  " + t + " = load " + llvmType(local->ty) + ", ptr " + local->addr);
@@ -218,6 +252,9 @@ namespace rx::ir {
         // &x / &mut x：结果是 x 的地址，类型是 Sema 记录的引用类型
         if (u.op == UO::Ref || u.op == UO::RefMut) {
             Place p = emitPlace(*u.operand);
+            if (terminated_) {
+                return {"", sema_.exprTypes().at(&u)};
+            }
             // 操作数是位置：直接返回地址
             // 例如 &x -> %s0
             if (!p.addr.empty()) {
@@ -226,6 +263,9 @@ namespace rx::ir {
             // 操作数不是位置，例如 &2：
             // 先给值分配一个临时栈槽，存进去，再把栈槽地址作为引用。
             Value v = emitExpr(*u.operand);
+            if (terminated_) {
+                return {"", sema_.exprTypes().at(&u)};
+            }
             std::string slot = freshSlot();
             line("  " + slot + " = alloca " + llvmType(v.ty));
             line("  store " + llvmType(v.ty) + " " + v.reg + ", ptr " + slot);
@@ -234,6 +274,9 @@ namespace rx::ir {
         // *p：p.reg 是 ptr，load 出被指向的值。
         if (u.op == UO::DeRef) {
             Value v = emitExpr(*u.operand);
+            if (terminated_) {
+                return {"", sema_.exprTypes().at(&u)};
+            }
             sema::TyPtr ty = sema_.exprTypes().at(&u);
             std::string t = tmp();
             line("  " + t + " = load " + llvmType(ty) + ", ptr " + v.reg);
@@ -241,6 +284,13 @@ namespace rx::ir {
         }
         // 其它一元运算先求操作数。
         Value v = emitExpr(*u.operand);
+        if (terminated_) {
+            return {"", sema_.exprTypes().at(&u)};
+        }
+        // 标量引用参与标量一元运算时自动 load
+        if (u.op == UO::Neg || u.op == UO::Not) {
+            v = scalarize(v);
+        }
         std::string t = tmp();
         // -x
         if (u.op == UO::Neg) {
@@ -262,12 +312,22 @@ namespace rx::ir {
     IrGen::Value IrGen::emitCast(const ast::Cast& c) {
         Value v = emitExpr(*c.operand);
         sema::TyPtr to = sema_.exprTypes().at(&c);
-
+        if (terminated_) {
+            return {"", to};
+        }
+        // bool -> int
         if (v.ty && v.ty->kind == sema::Ty::Kind::Bool && to && to->kind == sema::Ty::Kind::Int) {
             std::string t = tmp();
-            line("  " + t + " = icmp ne i32 " + v.reg + ", 0");
+            line("  " + t + " = zext i1 " + v.reg + " to " + llvmType(to));
             return {t, to};
         }
+        // int->bool
+        if (v.ty && v.ty->kind == sema::Ty::Kind::Int && to && to->kind == sema::Ty::Kind::Bool) {
+            std::string t = tmp();
+            line("  " + t + " = icmp ne " + llvmType(v.ty) +
+                 " " + v.reg + ", 0");
+            return {t, to};
+            }
         // 32 位整数之间是恒等转换
         return {v.reg, to};
     }
@@ -276,9 +336,15 @@ namespace rx::ir {
         if (b.op == ast::BinaryOp::And || b.op == ast::BinaryOp::Or) {
             return emitLogical(b);
         }
-        Value l = scalarize(emitExpr(*b.lhs));
-        Value r = scalarize(emitExpr(*b.rhs));
         sema::TyPtr ty = sema_.exprTypes().at(&b);
+        Value l = scalarize(emitExpr(*b.lhs));
+        if (terminated_) {
+            return {"", ty};
+        }
+        Value r = scalarize(emitExpr(*b.rhs));
+        if (terminated_) {
+            return {"", ty};
+        }
         return emitBinaryOp(b.op, l, r, ty);
     }
 
@@ -296,6 +362,9 @@ namespace rx::ir {
         if (name == "println_i32" || name == "print_i32") {
             if (c.args.empty()) return {"", sema::tyUnit()};
             Value v = emitExpr(*c.args[0]);
+            if (terminated_) {
+                return {"", sema::tyUnit()};
+            }
             emitPrint(name == "println_i32" ? "fmt_i32_nl" : "fmt_i32", v.reg);
             return {"", sema::tyUnit()};
         }
@@ -309,6 +378,9 @@ namespace rx::ir {
         std::string args;
         for (std::size_t i = 0; i < c.args.size(); ++i) {
             Value a = emitExpr(*c.args[i]);
+            if (terminated_) {
+                return {"", sema_.exprTypes().at(&c)};
+            }
             if (i) {
                 args += ", ";
             }
@@ -321,7 +393,7 @@ namespace rx::ir {
         }
 
         std::string t = tmp();
-        line("  " + t + " = call i32 @rx_" + name + "(" + args + ")");
+        line("  " + t + " = call " + llvmType(fnTy->ret) + " @rx_" + name + "(" + args + ")");
         return {t, fnTy->ret};
     }
 
@@ -329,8 +401,13 @@ namespace rx::ir {
         Value v{"", sema::tyUnit()};
         if (r.value) {
             v = emitExpr(*r.value);
+            if (terminated_) {
+                return {"", sema::tyUnit()};
+            }
+            emitReturnValue(v);
+        } else {
+            emitReturnValue({"", sema::tyUnit()});
         }
-        emitReturnValue(v);
         terminated_ = true;
         return {"", sema::tyUnit()};
     }
@@ -403,6 +480,31 @@ namespace rx::ir {
                 return {v.reg, ty};
             }
         }
+        // s.x 这种字段位置。
+        if (auto* f = dynamic_cast<const ast::Field*>(&e)) {
+            // 先拿到结构体本身的地址。
+            Place base = emitBasePlace(*f->target);
+            if (terminated_ || base.addr.empty() || !base.ty || base.ty->kind != sema::Ty::Kind::Struct) {
+                return {"", nullptr};
+            }
+            const sema::StructInfo* info = sema_.symbols().findStruct(base.ty->name);
+            if (!info) {
+                return {"", nullptr};
+            }
+            auto it = std::find(info->fieldOrder.begin(), info->fieldOrder.end(), f->name);
+            if (it == info->fieldOrder.end()) {
+                return {"", nullptr};
+            }
+            std::size_t index = static_cast<std::size_t>(std::distance(info->fieldOrder.begin(), it));
+            auto ft = info->fieldTypes.find(f->name);
+            if (ft == info->fieldTypes.end() || !ft->second) {
+                return {"", nullptr};
+            }
+            // getelementptr %struct.Pair, ptr %base, i32 0, i32 fieldIndex
+            std::string fieldAddr = tmp();
+            line("  " + fieldAddr + " = getelementptr inbounds " + llvmType(base.ty) + ", ptr " + base.addr + ", i32 0, i32 " + std::to_string(index));
+            return {fieldAddr, ft->second};
+        }
         return {"", nullptr};
     }
 
@@ -410,8 +512,11 @@ namespace rx::ir {
         // 普通赋值按语言语义是“先求右值，再求左值位置”
         if (a.op == ast::AssignOp::Assign) {
             Value rhs = emitExpr(*a.rhs);
+            if (terminated_) {
+                return {"", sema::tyUnit()};
+            }
             Place lhs = emitPlace(*a.lhs);
-            if (lhs.addr.empty() || !lhs.ty) {
+            if (terminated_ || lhs.addr.empty() || !lhs.ty) {
                 return {"", sema::tyUnit()};
             }
             line("  store " + llvmType(lhs.ty) + " " + rhs.reg + ", ptr " + lhs.addr);
@@ -419,9 +524,7 @@ namespace rx::ir {
         }
         // 复合赋值：先定位左值，再读旧值
         Place lhs = emitPlace(*a.lhs);
-        if (lhs.addr.empty() || !lhs.ty) {
-            // 非法左值应该已经被 Sema 拒绝
-            emitExpr(*a.rhs);
+        if (terminated_ || lhs.addr.empty() || !lhs.ty) {
             return {"", sema::tyUnit()};
         }
         std::string oldT = tmp();
@@ -429,6 +532,9 @@ namespace rx::ir {
         Value old{oldT, lhs.ty};
         // 右值如果是 &2 这种引用，先 load 成标量。
         Value rhs = scalarize(emitExpr(*a.rhs));
+        if (terminated_) {
+            return {"", sema::tyUnit()};
+        }
         // 把 +=/-= 等映射成普通二元运算。
         ast::BinaryOp bop = ast::BinaryOp::Add;
         switch (a.op) {
@@ -494,14 +600,20 @@ namespace rx::ir {
                      l.reg + ", " + r.reg);
                 break;
             case BO::Shl:
-                line("  " + t + " = shl i32 " +
-                     l.reg + ", " + r.reg);
+            case BO::Shr: {
+                // Rx 的 32 位移位计数按低 5 位截断
+                // 动态移位之前碰巧靠 RV32 硬件 masking 通过了
+                // 但 LLVM 常量折叠会在我们之前把越界移位折成 poison/0。
+                std::string count = tmp();
+                line("  " + count + " = and i32 " + r.reg + ", 31");
+
+                if (op == BO::Shl) {
+                    line("  " + t + " = shl i32 " + l.reg + ", " + count);
+                } else {
+                    line("  " + t + " = " + (isUnsigned(l.ty) ? "lshr" : "ashr") + " i32 " + l.reg + ", " + count);
+                }
                 break;
-            case BO::Shr:
-                line("  " + t + " = " +
-                     (isUnsigned(l.ty) ? "lshr" : "ashr") +
-                     " i32 " + l.reg + ", " + r.reg);
-                break;
+            }
             case BO::Eq:
             case BO::Ne:
                 // bool 比较 -> icmp eq i1
@@ -513,11 +625,13 @@ namespace rx::ir {
             case BO::Gt:
             case BO::Ge: {
                 std::string pred;
-                if (op == BO::Lt) pred = isUnsigned(l.ty) ? "ult" : "slt";
-                if (op == BO::Le) pred = isUnsigned(l.ty) ? "ule" : "sle";
-                if (op == BO::Gt) pred = isUnsigned(l.ty) ? "ugt" : "sgt";
-                if (op == BO::Ge) pred = isUnsigned(l.ty) ? "uge" : "sge";
-                // i1 上做 slt/sgt 也是合法的，false < true 成立。
+                bool unsignedPred = isBool || isUnsigned(l.ty);
+                if (op == BO::Lt) pred = unsignedPred ? "ult" : "slt";
+                if (op == BO::Le) pred = unsignedPred ? "ule" : "sle";
+                if (op == BO::Gt) pred = unsignedPred ? "ugt" : "sgt";
+                if (op == BO::Ge) pred = unsignedPred ? "uge" : "sge";
+                // i1 的 signed 解释下 1 == -1，slt false,true 会得到 false
+                // 所以 bool 的比较必须用 unsigned predicate
                 line("  " + t + " = icmp " + pred + " " + opTy + " " + l.reg + ", " + r.reg);
                 break;
             }
@@ -533,10 +647,15 @@ namespace rx::ir {
 
     IrGen::Value IrGen::emitLogical(const ast::Binary &b) {
         const bool isAnd = b.op == ast::BinaryOp::And;
+        sema::TyPtr ty = sema_.exprTypes().at(&b);
+        // 逻辑结果先存这里，最后统一 load
         std::string slot = freshSlot();
         line("  " + slot + " = alloca i1");
         // 先求左值。
         Value l = scalarize(emitExpr(*b.lhs));
+        if (terminated_) {
+            return {"", ty};
+        }
         std::string rhsL = freshLabel("logic.rhs.");
         std::string shortL = freshLabel("logic.short.");
         std::string endL = freshLabel("logic.end.");
@@ -555,14 +674,16 @@ namespace rx::ir {
         line(rhsL + ":");
         terminated_ = false;
         Value r = scalarize(emitExpr(*b.rhs));
-        line("  store i1 " + r.reg + ", ptr " + slot);
-        line("  br label %" + endL);
+        if (!terminated_) {
+            line("  store i1 " + r.reg + ", ptr " + slot);
+            line("  br label %" + endL);
+        }
         // 汇合点
         line(endL + ":");
         terminated_ = false;
         std::string t = tmp();
         line("  " + t + " = load i1, ptr " + slot);
-        return {t, sema_.exprTypes().at(&b)};
+        return {t, ty};
     }
 
     IrGen::Value IrGen::emitIf(const ast::If &n) {
@@ -590,12 +711,12 @@ namespace rx::ir {
         line(thenL + ":");
         terminated_ = false;
         Value tv = emitBlock(*n.thenBlock, true);
+        bool thenTerm = terminated_;
         // 只有 then 分支没有 return/break/continue 时，
         // 才需要把值写进结果槽并跳到汇合块。
-        if (!terminated_) {
+        if (!thenTerm) {
             if (!slot.empty()) {
-                line("  store " + llvmType(ty) + " " + tv.reg +
-                     ", ptr " + slot);
+                line("  store " + llvmType(ty) + " " + tv.reg + ", ptr " + slot);
             }
             line("  br label %" + endL);
         }
@@ -611,20 +732,25 @@ namespace rx::ir {
                 ev = emitExpr(*n.elseBranch);
             }
         }
-        if (!terminated_) {
+        bool elseTerm = terminated_;
+        if (!elseTerm) {
             if (!slot.empty()) {
-                line("  store " + llvmType(ty) + " " + ev.reg +
-                     ", ptr " + slot);
+                line("  store " + llvmType(ty) + " " + ev.reg + ", ptr " + slot);
             }
             line("  br label %" + endL);
+        }
+        // 两个分支都发散：整个 if 表达式永远不会正常产生值，类型通常是 Never
+        // 此时不生成 if.end，保持 terminated_ = true，让外层 emitBlock / emitFunction 停止生成后续语句。
+        if (thenTerm && elseTerm) {
+            terminated_ = true;
+            return {"", ty};
         }
         // 汇合块
         line(endL + ":");
         terminated_ = false;
         if (!slot.empty()) {
             std::string t = tmp();
-            line("  " + t + " = load " + llvmType(ty) +
-                 ", ptr " + slot);
+            line("  " + t + " = load " + llvmType(ty) + ", ptr " + slot);
             return {t, ty};
         }
         return {"", sema::tyUnit()};
@@ -642,14 +768,16 @@ namespace rx::ir {
         line(condL + ":");
         terminated_ = false;
         Value cond = scalarize(emitExpr(*n.condition));
-        line("  br i1 " + cond.reg + ", label %" + bodyL + ", label %" + endL);
-        // 循环体
-        line(bodyL + ":");
-        terminated_ = false;
-        emitBlock(*n.body, true);
-        // 循环体没有 break/continue/return 时，回到条件块
         if (!terminated_) {
-            line("  br label %" + condL);
+            line("  br i1 " + cond.reg + ", label %" + bodyL + ", label %" + endL);
+            // 循环体
+            line(bodyL + ":");
+            terminated_ = false;
+            emitBlock(*n.body, true);
+            // 循环体没有 break/continue/return 时，回到条件块
+            if (!terminated_) {
+                line("  br label %" + condL);
+            }
         }
         // 退出块
         line(endL + ":");
@@ -702,6 +830,9 @@ namespace rx::ir {
         LoopCtx ctx = loops_.back();
         if (n.value) {
             Value v = scalarize(emitExpr(*n.value));
+            if (terminated_) {
+                return {"", sema::tyUnit()};
+            }
             // 只有 loop 表达式需要保存 break value
             // while 的 resultSlot 为空
             if (!ctx.resultSlot.empty()) {
@@ -731,6 +862,158 @@ namespace rx::ir {
             v = {t, v.ty->refTo};
         }
         return v;
+    }
+
+    void IrGen::emitStructTypes() {
+        for (auto& entry : sema_.symbols().structs()) {
+            emitStructType(entry.first);
+        }
+    }
+
+    void IrGen::emitInlineStructDeps(const sema::TyPtr& t) {
+        if (!t) {
+            return;
+        }
+        switch (t->kind) {
+            case sema::Ty::Kind::Struct:
+                // 字段直接内联另一个 struct，必须先定义它。
+                emitStructType(t->name);
+                return;
+            case sema::Ty::Kind::Array:
+                // 数组的元素内联在布局里，继续往元素里找。
+                emitInlineStructDeps(t->element);
+                return;
+            case sema::Ty::Kind::Ref:
+            case sema::Ty::Kind::Box:
+            case sema::Ty::Kind::Vec:
+            case sema::Ty::Kind::Int:
+            case sema::Ty::Kind::Bool:
+            case sema::Ty::Kind::Unit:
+            case sema::Ty::Kind::Never:
+            case sema::Ty::Kind::Fn:
+            case sema::Ty::Kind::Error:
+                // 间接或叶子，不会形成内联布局依赖。
+                return;
+        }
+    }
+
+    void IrGen::emitStructType(const std::string& name) {
+        if (emittedStructs_.count(name)) {
+            return;
+        }
+        const sema::StructInfo* info = sema_.symbols().findStruct(name);
+        if (!info || !info->def) {
+            return;
+        }
+        // 先标记，避免非法内联递归时无限递归。
+        // 合法程序里 Sema 的 Layout 已经拒绝内联环。
+        emittedStructs_.insert(name);
+        // 先输出字段内联依赖的 struct。
+        for (const auto& fname : info->fieldOrder) {
+            auto it = info->fieldTypes.find(fname);
+            if (it != info->fieldTypes.end()) {
+                emitInlineStructDeps(it->second);
+            }
+        }
+        // 按字段声明顺序输出 LLVM struct 类型。
+        std::string fields;
+        for (std::size_t i = 0; i < info->fieldOrder.size(); ++i) {
+            if (i) {
+                fields += ", ";
+            }
+            auto it = info->fieldTypes.find(info->fieldOrder[i]);
+            if (it != info->fieldTypes.end() && it->second) {
+                fields += llvmType(it->second);
+            } else {
+                // 正常不会走到这里,Sema 已经保证字段类型有效。
+                fields += "i32";
+            }
+        }
+        line("%struct." + name + " = type { " + fields + " }");
+    }
+
+    IrGen::Place IrGen::emitBasePlace(const ast::Expr& e) {
+        // 先尝试把表达式当成“位置”处理。
+        Place p = emitPlace(e);
+        if (terminated_) {
+            return {"", nullptr};
+        }
+        // 不是位置：求值后 spill 到临时栈槽，得到地址。
+        // 例如 make().x、Pair { ... }.x。
+        if (p.addr.empty() || !p.ty) {
+            Value v = emitExpr(e);
+            if (terminated_) {
+                return {"", nullptr};
+            }
+            std::string slot = freshSlot();
+            line("  " + slot + " = alloca " + llvmType(v.ty));
+            line("  store " + llvmType(v.ty) + " " + v.reg + ", ptr " + slot);
+            p = {slot, v.ty};
+        }
+        // 逐层剥掉 Ref / Box。
+        // 对局部变量：
+        //   let r: &Pair = ...;
+        // 的 addr 是 r 变量本身的地址，里面存的是 ptr；
+        // 需要 load 一次才拿到 Pair 的地址。
+        while (p.ty && (p.ty->kind == sema::Ty::Kind::Ref || p.ty->kind == sema::Ty::Kind::Box)) {
+            std::string t = tmp();
+            line("  " + t + " = load ptr, ptr " + p.addr);
+            p.addr = t;
+            p.ty = (p.ty->kind == sema::Ty::Kind::Ref) ? p.ty->refTo : p.ty->element;
+        }
+        return p;
+    }
+
+    IrGen::Value IrGen::emitField(const ast::Field& n) {
+        Place p = emitPlace(n);
+        if (terminated_ || p.addr.empty() || !p.ty) {
+            // 正常不会走到这里；Sema 已保证字段合法。
+            return {"0", sema_.exprTypes().at(&n)};
+        }
+        std::string t = tmp();
+        line("  " + t + " = load " + llvmType(p.ty) + ", ptr " + p.addr);
+        return {t, p.ty};
+    }
+
+    IrGen::Value IrGen::emitStructLit(const ast::StructLit& n) {
+        sema::TyPtr ty = sema_.exprTypes().at(&n);
+        if (!ty || ty->kind != sema::Ty::Kind::Struct) {
+            return {"0", ty};
+        }
+        const sema::StructInfo* info = sema_.symbols().findStruct(ty->name);
+        if (!info) {
+            return {"0", ty};
+        }
+        // 先分配一个临时 struct。
+        std::string slot = freshSlot();
+        line("  " + slot + " = alloca " + llvmType(ty));
+        // 按源码书写顺序求值字段初值。
+        // 这对带副作用的初始化很重要：
+        //   S { y: [mark(1), mark(2)], x: mark(3) }
+        // 应该先打印 1、2，再打印 3。
+        for (const auto& fi : n.fields) {
+            auto it = std::find(info->fieldOrder.begin(), info->fieldOrder.end(),fi.name);
+            if (it == info->fieldOrder.end()) {
+                // Sema 已报错；这里仍然求值一次，保持副作用顺序。
+                emitExpr(*fi.value);
+                continue;
+            }
+            std::size_t index = static_cast<std::size_t>(std::distance(info->fieldOrder.begin(), it));
+            auto ft = info->fieldTypes.find(fi.name);
+            sema::TyPtr fieldTy = (ft != info->fieldTypes.end()) ? ft->second : nullptr;
+            Value v = emitExpr(*fi.value);
+            if (terminated_) {
+                return {"", ty};
+            }
+            std::string fieldAddr = tmp();
+            line("  " + fieldAddr + " = getelementptr inbounds " + llvmType(ty) + ", ptr " + slot + ", i32 0, i32 " + std::to_string(index));
+            line("  store " + llvmType(fieldTy) + " " + v.reg + ", ptr " + fieldAddr);
+        }
+        // 把整个 struct load 成值返回。
+        // let p = Pair { ... } 会再 store 到 p 的栈槽，实现按值复制。
+        std::string result = tmp();
+        line("  " + result + " = load " + llvmType(ty) + ", ptr " + slot);
+        return {result, ty};
     }
 
     void IrGen::emitReturnValue(const Value& v) {
