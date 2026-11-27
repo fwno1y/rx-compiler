@@ -38,6 +38,19 @@ namespace rx::ir {
             return std::strtoll(digits.c_str(), nullptr, base);
         }
     }
+    // 辅助空值
+    std::string zeroValue(const std::string& ty) {
+        if (ty == "i1") {
+            return "false";
+        }
+        if (ty == "ptr") {
+            return "null";
+        }
+        if (!ty.empty() && (ty[0] == '%' || ty[0] == '[')) {
+            return "zeroinitializer";
+        }
+        return "0";
+    }
     // 类型辅助
     std::string IrGen::llvmType(const sema::TyPtr& ty) {
         if (!ty) {
@@ -109,14 +122,12 @@ namespace rx::ir {
             return;
         }
         sema::TyPtr fnTy = sym->type;
-
         sema::TyPtr savedReturn = curReturn_;
         bool savedTerminated = terminated_;
         curReturn_ = fnTy->ret;
         terminated_ = false;
         scopes_.clear();
         scopes_.emplace_back();
-
         std::string params;
         for (std::size_t i = 0; i < fn.params.params.size(); ++i) {
             // 参数类型从 Sema 的函数类型里取
@@ -126,10 +137,8 @@ namespace rx::ir {
             }
             params += llvmType(pty) + " %a" + std::to_string(i);
         }
-
         line("define " + llvmType(curReturn_) + " @rx_" + fn.name + "(" + params + ") {");
         line("entry:");
-
         for (std::size_t i = 0; i < fn.params.params.size(); ++i) {
             sema::TyPtr pty = (i < fnTy->params.size()) ? fnTy->params[i] : sema::tyInt("i32");
             std::string addr = freshSlot();
@@ -138,7 +147,6 @@ namespace rx::ir {
             // 参数名 -> Local{地址, 类型}
             scopes_.back()[fn.params.params[i].binding.name] = Local{addr, pty};
         }
-
         if (fn.body) {
             // 函数体本身已经处于函数级作用域，所以 createsScope=false。
             Value v = emitBlock(*fn.body, false);
@@ -155,14 +163,12 @@ namespace rx::ir {
             } else {
                 // 这里只是保证生成的 IR 有终结指令。
                 std::string ty = llvmType(curReturn_);
-                std::string val = (ty == "i1") ? "false" : (ty == "ptr") ? "null" : "0";
+                std::string val = zeroValue(ty);
                 line("  ret " + ty + " " + val);;
             }
         }
-
         line("}");
         line("");
-
         scopes_.pop_back();
         curReturn_ = savedReturn;
         terminated_ = savedTerminated;
@@ -216,6 +222,9 @@ namespace rx::ir {
         if (auto* n = dynamic_cast<const ast::Field*>(&e)) return emitField(*n);
         if (auto* n = dynamic_cast<const ast::StructLit*>(&e)) return emitStructLit(*n);
         if (dynamic_cast<const ast::UnitExpr*>(&e)) return {"", sema::tyUnit()};
+        if (auto* n = dynamic_cast<const ast::ArrayLit*>(&e)) return emitArrayLit(*n);
+        if (auto* n = dynamic_cast<const ast::ArrayRepeat*>(&e)) return emitArrayRepeat(*n);
+        if (auto* n = dynamic_cast<const ast::Index*>(&e)) return emitIndex(*n);
         return {"0", sema::tyInt("i32")};
     }
 
@@ -480,9 +489,9 @@ namespace rx::ir {
                 return {v.reg, ty};
             }
         }
-        // s.x 这种字段位置。
+        // s.x 这种字段位置
         if (auto* f = dynamic_cast<const ast::Field*>(&e)) {
-            // 先拿到结构体本身的地址。
+            // 先拿到结构体本身的地址
             Place base = emitBasePlace(*f->target);
             if (terminated_ || base.addr.empty() || !base.ty || base.ty->kind != sema::Ty::Kind::Struct) {
                 return {"", nullptr};
@@ -504,6 +513,35 @@ namespace rx::ir {
             std::string fieldAddr = tmp();
             line("  " + fieldAddr + " = getelementptr inbounds " + llvmType(base.ty) + ", ptr " + base.addr + ", i32 0, i32 " + std::to_string(index));
             return {fieldAddr, ft->second};
+        }
+        // a[i] 这种下标位置
+        if (auto* ix = dynamic_cast<const ast::Index*>(&e)) {
+            // 先求 base 的地址。
+            // base 可能是局部数组、数组字段、&[T;N]、Box<[T;N]> 等。
+            Place base = emitBasePlace(*ix->target);
+            if (terminated_ || base.addr.empty() || !base.ty) {
+                return {"", nullptr};
+            }
+            // 再求 index。
+            // Rx/Rust 的顺序是 base 先求值，index 后求值
+            Value idx = scalarize(emitExpr(*ix->index));
+            if (terminated_) {
+                return {"", nullptr};
+            }
+            // 目前只处理固定长度数组。
+            if (base.ty->kind == sema::Ty::Kind::Array) {
+                std::string elemAddr = tmp();
+                // [N x T] 的 GEP 两个索引：
+                //   第一个 0：从“指向数组”走到“数组本身”
+                //   第二个 idx：数组内第 idx 个元素
+                line("  " + elemAddr + " = getelementptr inbounds " +
+                     llvmType(base.ty) + ", ptr " + base.addr +
+                     ", i32 0, i32 " + idx.reg);
+
+                return {elemAddr, base.ty->element};
+            }
+            // Vec 下一阶段
+            return {"", nullptr};
         }
         return {"", nullptr};
     }
@@ -829,7 +867,7 @@ namespace rx::ir {
         }
         LoopCtx ctx = loops_.back();
         if (n.value) {
-            Value v = scalarize(emitExpr(*n.value));
+            Value v = emitExpr(*n.value);
             if (terminated_) {
                 return {"", sema::tyUnit()};
             }
@@ -1016,13 +1054,73 @@ namespace rx::ir {
         return {result, ty};
     }
 
+    IrGen::Value IrGen::emitIndex(const ast::Index& n) {
+        Place p = emitPlace(n);
+        if (terminated_ || p.addr.empty() || !p.ty) {
+            // 正常不会走到这里；Sema 已保证 index 合法
+            return {"0", sema_.exprTypes().at(&n)};
+        }
+        std::string t = tmp();
+        line("  " + t + " = load " + llvmType(p.ty) + ", ptr " + p.addr);
+        return {t, p.ty};
+    }
+
+    IrGen::Value IrGen::emitArrayLit(const ast::ArrayLit& n) {
+        sema::TyPtr ty = sema_.exprTypes().at(&n);
+        if (!ty || ty->kind != sema::Ty::Kind::Array) {
+            return {"0", ty};
+        }
+        std::string slot = freshSlot();
+        line("  " + slot + " = alloca " + llvmType(ty));
+        // 从左到右求值。
+        // 这对带副作用的元素很重要。
+        for (std::size_t i = 0; i < n.elements.size(); ++i) {
+            Value v = emitExpr(*n.elements[i]);
+            if (terminated_) {
+                return {"", ty};
+            }
+            std::string elemAddr = tmp();
+            line("  " + elemAddr + " = getelementptr inbounds " + llvmType(ty) + ", ptr " + slot + ", i32 0, i32 " + std::to_string(i));
+            line("  store " + llvmType(ty->element) + " " + v.reg + ", ptr " + elemAddr);
+        }
+        // 把整个数组 load 成值返回。
+        // let b = a 会再 store 到 b 的栈槽，实现按值复制。
+        std::string result = tmp();
+        line("  " + result + " = load " + llvmType(ty) + ", ptr " + slot);
+        return {result, ty};
+    }
+
+    IrGen::Value IrGen::emitArrayRepeat(const ast::ArrayRepeat& n) {
+        sema::TyPtr ty = sema_.exprTypes().at(&n);
+        if (!ty || ty->kind != sema::Ty::Kind::Array) {
+            return {"0", ty};
+        }
+        std::string slot = freshSlot();
+        line("  " + slot + " = alloca " + llvmType(ty));
+        // 只求值一次。
+        Value v = emitExpr(*n.element);
+        if (terminated_) {
+            return {"", ty};
+        }
+        // 复制到每个槽位。
+        // 如果元素是 struct/array，这里 store 聚合值，会做按位复制。
+        for (std::size_t i = 0; i < ty->len; ++i) {
+            std::string elemAddr = tmp();
+            line("  " + elemAddr + " = getelementptr inbounds " + llvmType(ty) + ", ptr " + slot + ", i32 0, i32 " + std::to_string(i));
+            line("  store " + llvmType(ty->element) + " " + v.reg + ", ptr " + elemAddr);
+        }
+        std::string result = tmp();
+        line("  " + result + " = load " + llvmType(ty) + ", ptr " + slot);
+        return {result, ty};
+    }
+
     void IrGen::emitReturnValue(const Value& v) {
         if (isUnitType(curReturn_)) {
             line("  ret void");
             return;
         }
         std::string ty = llvmType(curReturn_);
-        std::string val = v.reg;
+        std::string val = v.reg.empty() ? zeroValue(ty) : v.reg;
         if (val.empty()) {
             if (ty == "i1") {
                 val = "false";

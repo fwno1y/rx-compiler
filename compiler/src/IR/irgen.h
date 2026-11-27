@@ -123,6 +123,11 @@ namespace rx::ir {
         // struct 字面量和字段读取。
         Value emitStructLit(const ast::StructLit& n);
         Value emitField(const ast::Field& n);
+        // 数组字面量和重复数组
+        Value emitArrayLit(const ast::ArrayLit& n);
+        Value emitArrayRepeat(const ast::ArrayRepeat& n);
+        // 下标读取
+        Value emitIndex(const ast::Index& n);
         // 辅助函数
         void emitReturnValue(const Value& v);
         void emitPrint(const std::string& fmt, const std::string& value);
