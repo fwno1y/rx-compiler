@@ -94,15 +94,28 @@ namespace rx::ir {
         // REIMU 提供 C libc
         line("declare i32 @printf(ptr, ...)");
         line("declare i32 @scanf(ptr, ...)");
+        line("declare ptr @malloc(i32)");
+        line("declare void @free(ptr)");
         line("");
         // 结构体类型必须在任何函数定义之前出现
         emitStructTypes();
         line("");
-
         for (auto& item : crate.items) {
-            auto* fn = dynamic_cast<const ast::FunctionDef*>(item.get());
-            if (fn) {
+            if (auto* fn = dynamic_cast<const ast::FunctionDef*>(item.get())) {
                 emitFunction(*fn);
+                continue;
+            }
+            if (auto* impl = dynamic_cast<const ast::Impl*>(item.get())) {
+                std::string typeName = implTargetName(*impl);
+                if (typeName.empty()) {
+                    continue;
+                }
+                for (auto& sub : impl->items) {
+                    if (auto* m = dynamic_cast<const ast::FunctionDef*>(sub.get())) {
+                        emitMethodFunction(typeName, *m);
+                    }
+                    // impl 里的 const 已经在 Sema 求值，不需要 emit
+                }
             }
         }
         // REIMU 从全局 main 启动；用户 main 改名 rx_main
@@ -114,64 +127,145 @@ namespace rx::ir {
             line("}");
         }
     }
-
     // 函数
     void IrGen::emitFunction(const ast::FunctionDef& fn) {
         const sema::Symbol* sym = sema_.symbols().findGlobal(fn.name);
         if (!sym || !sym->type || sym->type->kind != sema::Ty::Kind::Fn) {
             return;
         }
-        sema::TyPtr fnTy = sym->type;
+
+        emitFunctionCommon(
+            fn,
+            "rx_" + fn.name,
+            sym->type,
+            "",                          // 顶层函数没有 Self
+            sema::ReceiverKind::None
+        );
+    }
+    // 方法查找
+    void IrGen::emitMethodFunction(const std::string& typeName,
+                                   const ast::FunctionDef& fn) {
+        const sema::StructInfo* info = sema_.symbols().findStruct(typeName);
+        if (!info) {
+            return;
+        }
+
+        auto it = info->methods.find(fn.name);
+        if (it == info->methods.end() || !it->second) {
+            return;
+        }
+
+        auto rit = info->methodReceivers.find(fn.name);
+        sema::ReceiverKind rk =
+            (rit == info->methodReceivers.end())
+                ? sema::ReceiverKind::None
+                : rit->second;
+
+        emitFunctionCommon(
+            fn,
+            "rx_" + typeName + "__" + fn.name,
+            it->second,
+            typeName,
+            rk
+        );
+    }
+    void IrGen::emitFunctionCommon(const ast::FunctionDef& fn, const std::string& irName, sema::TyPtr fnTy, const std::string& selfType, sema::ReceiverKind receiver) {
+        if (!fnTy || fnTy->kind != sema::Ty::Kind::Fn) {
+            return;
+        }
         sema::TyPtr savedReturn = curReturn_;
         bool savedTerminated = terminated_;
+        std::string savedSelf = curSelfType_;
         curReturn_ = fnTy->ret;
+        curSelfType_ = selfType;
         terminated_ = false;
         scopes_.clear();
         scopes_.emplace_back();
         std::string params;
+        // self 参数
+        bool hasSelf = (receiver != sema::ReceiverKind::None);
+        sema::TyPtr selfTy;
+        std::string selfTyName;
+        if (hasSelf) {
+            sema::TyPtr structTy = sema::tyStruct(selfType);
+            if (receiver == sema::ReceiverKind::Value) {
+                selfTy = structTy;
+            } else {
+                selfTy = sema::tyRef(
+                    structTy,
+                    receiver == sema::ReceiverKind::RefMut
+                );
+            }
+            selfTyName = llvmType(selfTy);
+            params += selfTyName + " %self";
+        }
+        // 普通参数
         for (std::size_t i = 0; i < fn.params.params.size(); ++i) {
-            // 参数类型从 Sema 的函数类型里取
             sema::TyPtr pty = (i < fnTy->params.size()) ? fnTy->params[i] : sema::tyInt("i32");
-            if (i) {
+            if (!params.empty()) {
                 params += ", ";
             }
             params += llvmType(pty) + " %a" + std::to_string(i);
         }
-        line("define " + llvmType(curReturn_) + " @rx_" + fn.name + "(" + params + ") {");
+        line("define " + llvmType(curReturn_) + " @" + irName + "(" + params + ") {");
         line("entry:");
+        // self alloca + 绑定名字 "self"
+        if (hasSelf) {
+            std::string addr = freshSlot();
+            line("  " + addr + " = alloca " + selfTyName);
+            line("  store " + selfTyName + " %self, ptr " + addr);
+            scopes_.back()["self"] = Local{addr, selfTy};
+        }
+        // 普通参数 alloca
         for (std::size_t i = 0; i < fn.params.params.size(); ++i) {
             sema::TyPtr pty = (i < fnTy->params.size()) ? fnTy->params[i] : sema::tyInt("i32");
             std::string addr = freshSlot();
             line("  " + addr + " = alloca " + llvmType(pty));
-            line("  store " + llvmType(pty) + " %a" + std::to_string(i) + ", ptr " + addr);
-            // 参数名 -> Local{地址, 类型}
-            scopes_.back()[fn.params.params[i].binding.name] = Local{addr, pty};
+            line("  store " + llvmType(pty) + " %a" +
+                 std::to_string(i) + ", ptr " + addr);
+
+            scopes_.back()[fn.params.params[i].binding.name] =
+                Local{addr, pty};
         }
+
         if (fn.body) {
-            // 函数体本身已经处于函数级作用域，所以 createsScope=false。
             Value v = emitBlock(*fn.body, false);
-            // 如果函数体没有在内部 return，则把块结果作为返回值。
+
             if (!terminated_) {
                 emitReturnValue(v);
                 terminated_ = true;
             }
         }
-        // 如果函数体没有任何 return，也没有尾表达式，补默认返回。
+
         if (!terminated_) {
             if (isUnitType(curReturn_)) {
                 line("  ret void");
             } else {
-                // 这里只是保证生成的 IR 有终结指令。
                 std::string ty = llvmType(curReturn_);
-                std::string val = zeroValue(ty);
-                line("  ret " + ty + " " + val);;
+                line("  ret " + ty + " " + zeroValue(ty));
             }
         }
+
         line("}");
         line("");
+
         scopes_.pop_back();
         curReturn_ = savedReturn;
         terminated_ = savedTerminated;
+        curSelfType_ = savedSelf;
+    }
+    std::string IrGen::implTargetName(const ast::Impl& impl) {
+        const ast::Type* t = impl.target.get();
+        // impl (S) 允许括号
+        while (auto* p = dynamic_cast<const ast::ParenType*>(t)) {
+            t = p->inner.get();
+        }
+        auto* tp = dynamic_cast<const ast::TypePath*>(t);
+        if (!tp || tp->segments.empty()) {
+            return "";
+        }
+        // impl<'a> View<'a> -> "View"
+        return tp->segments.back().ident.text;
     }
     // 语句
     void IrGen::emitStmt(const ast::Stmt& s) {
@@ -225,6 +319,7 @@ namespace rx::ir {
         if (auto* n = dynamic_cast<const ast::ArrayLit*>(&e)) return emitArrayLit(*n);
         if (auto* n = dynamic_cast<const ast::ArrayRepeat*>(&e)) return emitArrayRepeat(*n);
         if (auto* n = dynamic_cast<const ast::Index*>(&e)) return emitIndex(*n);
+        if (auto* n = dynamic_cast<const ast::MethodCall*>(&e)) return emitMethodCall(*n);
         return {"0", sema::tyInt("i32")};
     }
 
@@ -237,23 +332,54 @@ namespace rx::ir {
     }
 
     IrGen::Value IrGen::emitPath(const ast::Path& p) {
-        if (p.segments.size() != 1) {
+        if (p.segments.empty()) {
             return {"0", sema::tyInt("i32")};
         }
-        Local* local = lookupLocal(p.segments[0].ident.text);
-        if (!local) {
-            sema::TyPtr ty = sema_.exprTypes().at(&p);
-            if (ty && (ty->kind == sema::Ty::Kind::Ref || ty->kind == sema::Ty::Kind::Box)) {
-                return {"null", ty};
+        // 1. 单段路径先查局部变量
+        // 局部变量必须优先，因为它可以遮蔽全局常量。
+        if (p.segments.size() == 1) {
+            const std::string& name = p.segments[0].ident.text;
+            if (Local* local = lookupLocal(name)) {
+                std::string t = tmp();
+                line("  " + t + " = load " + llvmType(local->ty) +
+                     ", ptr " + local->addr);
+                return {t, local->ty};
             }
-            if (ty && ty->kind == sema::Ty::Kind::Bool) {
-                return {"false", ty};
-            }
-            return {"0", ty};
         }
-        std::string t = tmp();
-        line("  " + t + " = load " + llvmType(local->ty) + ", ptr " + local->addr);
-        return {t, local->ty};
+        // 2. 再查常量
+        std::string key;
+        if (p.segments.size() == 1) {
+            key = p.segments[0].ident.text;
+        } else if (p.segments.size() == 2) {
+            std::string first = p.segments[0].ident.text;
+            // 方法体里的 Self::START
+            if (first == "Self") {
+                first = curSelfType_;
+            }
+            key = first + "::" + p.segments[1].ident.text;
+        } else {
+            return {"0", sema::tyInt("i32")};
+        }
+        const auto& consts = sema_.constValues();
+        auto it = consts.find(key);
+        if (it != consts.end()) {
+            const sema::ConstValue& cv = it->second;
+            // bool 常量用 true/false
+            if (cv.type && cv.type->kind == sema::Ty::Kind::Bool) {
+                return {cv.value ? "true" : "false", cv.type};
+            }
+            // 整数常量直接内联成立即数
+            return {std::to_string(cv.value), cv.type};
+        }
+        // 3. 仍然找不到：保持原来的 typed zero fallback。
+        sema::TyPtr ty = sema_.exprTypes().at(&p);
+        if (ty && (ty->kind == sema::Ty::Kind::Ref || ty->kind == sema::Ty::Kind::Box)) {
+            return {"null", ty};
+          }
+        if (ty && ty->kind == sema::Ty::Kind::Bool) {
+            return {"false", ty};
+        }
+        return {"0", ty};
     }
 
     IrGen::Value IrGen::emitUnary(const ast::Unary& u) {
@@ -359,11 +485,60 @@ namespace rx::ir {
 
     IrGen::Value IrGen::emitCall(const ast::Call& c) {
         auto* p = dynamic_cast<const ast::Path*>(c.target.get());
-        if (!p || p->segments.size() != 1) {
+        if (!p) {
+            return {"0", sema::tyInt("i32")};
+        }
+        // Box::<T>::new / Box::<T>::clone
+        if (p->segments.size() == 2) {
+            const std::string& tyName = p->segments[0].ident.text;
+            const std::string& fnName = p->segments[1].ident.text;
+
+            if (tyName == "Box") {
+                if (fnName == "new") {
+                    return emitBoxNew(c);
+                }
+                if (fnName == "clone") {
+                    return emitBoxClone(c);
+                }
+            }
+        }
+        if (p->segments.size() == 2) {
+            std::string typeName = p->segments[0].ident.text;
+            if (typeName == "Self") {
+                typeName = curSelfType_;
+            }
+            const std::string& fnName = p->segments[1].ident.text;
+            if (auto* info = sema_.symbols().findStruct(typeName)) {
+                auto it = info->methods.find(fnName);
+                if (it != info->methods.end() && it->second && it->second->kind == sema::Ty::Kind::Fn) {
+                    sema::TyPtr fnTy = it->second;
+                    std::string args;
+                    for (std::size_t i = 0; i < c.args.size(); ++i) {
+                        Value a = emitExpr(*c.args[i]);
+                        if (terminated_) {
+                            return {"", fnTy->ret};
+                        }
+                        if (i) {
+                            args += ", ";
+                        }
+                        args += llvmType(a.ty) + " " + a.reg;
+                    }
+                    std::string callee =
+                        "rx_" + typeName + "__" + fnName;
+                    if (isUnitType(fnTy->ret)) {
+                        line("  call void @" + callee + "(" + args + ")");
+                        return {"", sema::tyUnit()};
+                    }
+                    std::string t = tmp();
+                    line("  " + t + " = call " + llvmType(fnTy->ret) + " @" + callee + "(" + args + ")");
+                    return {t, fnTy->ret};
+                }
+            }
+        }
+        if (p->segments.size() != 1) {
             return {"0", sema::tyInt("i32")};
         }
         const std::string name = p->segments[0].ident.text;
-
         if (name == "get_i32") {
             return emitRuntimeGetI32(c);
         }
@@ -383,7 +558,6 @@ namespace rx::ir {
             return {"0", sema::tyInt("i32")};
         }
         sema::TyPtr fnTy = sym->type;
-
         std::string args;
         for (std::size_t i = 0; i < c.args.size(); ++i) {
             Value a = emitExpr(*c.args[i]);
@@ -1112,6 +1286,165 @@ namespace rx::ir {
         std::string result = tmp();
         line("  " + result + " = load " + llvmType(ty) + ", ptr " + slot);
         return {result, ty};
+    }
+
+    IrGen::Value IrGen::emitTypeSize(const sema::TyPtr& ty) {
+        // getelementptr T, ptr null, i32 1 得到“一个 T 之后”的地址，
+        // 再 ptrtoint 成 i32 就是 sizeof(T)。
+        std::string endPtr = tmp();
+        line("  " + endPtr + " = getelementptr inbounds " + llvmType(ty) + ", ptr null, i32 1");
+        std::string size = tmp();
+        line("  " + size + " = ptrtoint ptr " + endPtr + " to i32");
+        return {size, sema::tyInt("usize")};
+    }
+
+    IrGen::Value IrGen::emitBoxNew(const ast::Call& c) {
+        sema::TyPtr boxTy = sema_.exprTypes().at(&c);
+        if (!boxTy || boxTy->kind != sema::Ty::Kind::Box || !boxTy->element || c.args.size() != 1) {
+            return {"null", boxTy};
+        }
+        sema::TyPtr elemTy = boxTy->element;
+        // 先求值被装箱的值。
+        Value v = emitExpr(*c.args[0]);
+        if (terminated_) {
+            return {"", boxTy};
+        }
+        // malloc(sizeof(T))
+        Value size = emitTypeSize(elemTy);
+        std::string mem = tmp();
+        line("  " + mem + " = call ptr @malloc(i32 " + size.reg + ")");
+        // store T 到堆上
+        line("  store " + llvmType(elemTy) + " " + v.reg + ", ptr " + mem);
+        // Box<T> 就是 ptr
+        return {mem, boxTy};
+    }
+
+    IrGen::Value IrGen::emitBoxClone(const ast::Call& c) {
+        sema::TyPtr boxTy = sema_.exprTypes().at(&c);
+        if (!boxTy || boxTy->kind != sema::Ty::Kind::Box || !boxTy->element || c.args.size() != 1) {
+            return {"null", boxTy};
+        }
+        sema::TyPtr elemTy = boxTy->element;
+        // 参数类型是 &Box<T>
+        Value arg = emitExpr(*c.args[0]);
+        if (terminated_) {
+            return {"", boxTy};
+        }
+        // arg.reg 指向 Box 变量，里面存的是堆上的 T 指针
+        std::string src = tmp();
+        line("  " + src + " = load ptr, ptr " + arg.reg);
+        // 新 Box
+        Value size = emitTypeSize(elemTy);
+        std::string mem = tmp();
+        line("  " + mem + " = call ptr @malloc(i32 " + size.reg + ")");
+        // 目前做浅复制：load T，再 store T
+        std::string val = tmp();
+        line("  " + val + " = load " + llvmType(elemTy) + ", ptr " + src);
+        line("  store " + llvmType(elemTy) + " " + val + ", ptr " + mem);
+        return {mem, boxTy};
+    }
+
+    IrGen::Value IrGen::emitMethodCall(const ast::MethodCall& n) {
+        sema::TyPtr recvTy = sema_.exprTypes().at(n.target.get());
+        // 自动剥 Ref / Box
+        sema::TyPtr base = recvTy;
+        while (base && (base->kind == sema::Ty::Kind::Ref || base->kind == sema::Ty::Kind::Box)) {
+            base = (base->kind == sema::Ty::Kind::Ref) ? base->refTo : base->element;
+        }
+        const std::string& name = n.method.ident.text;
+        // 固定数组的 len 是编译期常量
+        if (base && base->kind == sema::Ty::Kind::Array && name == "len") {
+            // 但 target 本身可能有副作用，例如 arr().len()
+            Place p = emitPlace(*n.target);
+            if (terminated_) {
+                return {"", sema::tyInt("usize")};
+            }
+            if (p.addr.empty()) {
+                // 不是位置，求值一次保留副作用
+                Value v = emitExpr(*n.target);
+                if (terminated_) {
+                    return {"", sema::tyInt("usize")};
+                }
+            }
+            return {std::to_string(base->len), sema::tyInt("usize")};
+        }
+
+        // 用户结构体方法。
+        // 例如 c.add(4)、make().value()、b.add(1)、r.value()。
+        if (base && base->kind == sema::Ty::Kind::Struct) {
+            const sema::StructInfo* info = sema_.symbols().findStruct(base->name);
+            if (info) {
+                auto it = info->methods.find(name);
+                if (it != info->methods.end() && it->second &&
+                    it->second->kind == sema::Ty::Kind::Fn) {
+                    sema::TyPtr fnTy = it->second;
+                    sema::TyPtr retTy = fnTy->ret ? fnTy->ret : sema::tyUnit();
+
+                    auto rit = info->methodReceivers.find(name);
+                    sema::ReceiverKind rk =
+                        (rit == info->methodReceivers.end())
+                            ? sema::ReceiverKind::None
+                            : rit->second;
+
+                    // 关联函数不能用点调用，Sema 已经拒绝。
+                    if (rk != sema::ReceiverKind::None) {
+                        // receiver 统一先求地址：
+                        // - 普通值：&place / 临时值 spill 后的地址
+                        // - &T / &mut T：剥引用后的地址
+                        // - Box<T>：Box 内部的 T 地址
+                        Place recv = emitBasePlace(*n.target);
+                        if (terminated_ || recv.addr.empty()) {
+                            return {"0", retTy};
+                        }
+
+                        std::string args;
+
+                        if (rk == sema::ReceiverKind::Value) {
+                            // fn owned(self)：按值接收，load 出整个 struct。
+                            sema::TyPtr structTy = sema::tyStruct(base->name);
+                            std::string selfVal = tmp();
+                            line("  " + selfVal + " = load " +
+                                 llvmType(structTy) + ", ptr " + recv.addr);
+                            args = llvmType(structTy) + " " + selfVal;
+                        } else {
+                            // fn value(&self) / fn add(&mut self, ...)
+                            // LLVM 层都是 ptr。
+                            args = "ptr " + recv.addr;
+                        }
+
+                        for (std::size_t i = 0; i < n.args.size(); ++i) {
+                            Value a = emitExpr(*n.args[i]);
+                            if (terminated_) {
+                                return {"0", retTy};
+                            }
+                            args += ", " + llvmType(a.ty) + " " + a.reg;
+                        }
+
+                        std::string callee =
+                            "rx_" + base->name + "__" + name;
+
+                        if (isUnitType(fnTy->ret)) {
+                            line("  call void @" + callee +
+                                 "(" + args + ")");
+                            return {"", sema::tyUnit()};
+                        }
+
+                        std::string t = tmp();
+                        line("  " + t + " = call " +
+                             llvmType(retTy) + " @" + callee +
+                             "(" + args + ")");
+                        return {t, retTy};
+                    }
+                }
+            }
+        }
+
+        // 其它方法先求值以免漏副作用，再返回 0 占位
+        emitExpr(*n.target);
+        for (auto& a : n.args) {
+            emitExpr(*a);
+        }
+        return {"0", sema_.exprTypes().at(&n)};
     }
 
     void IrGen::emitReturnValue(const Value& v) {

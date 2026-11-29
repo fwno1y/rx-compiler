@@ -60,6 +60,7 @@ namespace rx::ir {
         std::vector<std::unordered_map<std::string, Local>> scopes_; // 作用域栈
         sema::TyPtr curReturn_; // 当前函数的返回类型
         bool terminated_ = false; // 当前块是否已经遇到过 return
+        std::string curSelfType_; // 用于 Self::CONST、Self::method 的解析
         // 生成新临时值名
         std::string tmp() {
             return "%t" + std::to_string(tmp_++);
@@ -76,8 +77,14 @@ namespace rx::ir {
         bool isUnitType(const sema::TyPtr& ty);
         // 从最内层作用域向外找局部变量
         Local* lookupLocal(const std::string& name);
-        // 函数生成
+        // 顶层函数
         void emitFunction(const ast::FunctionDef& fn);
+        // impl 里的方法
+        void emitMethodFunction(const std::string& typeName, const ast::FunctionDef& fn);
+        // 顶层函数和方法共用的生成逻辑
+        void emitFunctionCommon(const ast::FunctionDef& fn, const std::string& irName, sema::TyPtr fnTy, const std::string& selfType, sema::ReceiverKind receiver);
+        // 从 impl 的 target 里取出 struct 名字
+        std::string implTargetName(const ast::Impl& impl);
         // 语句生成
         void emitStmt(const ast::Stmt& s);
         // 表达式生成
@@ -128,6 +135,13 @@ namespace rx::ir {
         Value emitArrayRepeat(const ast::ArrayRepeat& n);
         // 下标读取
         Value emitIndex(const ast::Index& n);
+        // 方法调用；先支持数组 len
+        Value emitMethodCall(const ast::MethodCall& n);
+        // Box 内建
+        Value emitBoxNew(const ast::Call& c);
+        Value emitBoxClone(const ast::Call& c);
+        // 计算类型大小（字节）
+        Value emitTypeSize(const sema::TyPtr& ty);
         // 辅助函数
         void emitReturnValue(const Value& v);
         void emitPrint(const std::string& fmt, const std::string& value);

@@ -1321,7 +1321,9 @@ namespace rx::sema {
             }
         }
         for (auto& name : globalNames) {
-            constEval_.evalGlobal(name);
+            if (auto v = constEval_.evalGlobal(name)) {
+                constValues_[name] = *v;
+            }
         }
         // 再逐个 impl 设置 Self 上下文并检查关联常量
         for (auto& entry : symbols_.structs()) {
@@ -1331,7 +1333,9 @@ namespace rx::sema {
                 names.push_back(c.first);
             }
             for (auto& name : names) {
-                constEval_.evalAssoc(entry.first, name);
+                if (auto v = constEval_.evalAssoc(entry.first, name)) {
+                    constValues_[entry.first + "::" + name] = *v;
+                }
             }
         }
         constEval_.setSelfType("");

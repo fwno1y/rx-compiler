@@ -23,6 +23,9 @@ namespace rx::sema {
         const std::unordered_map<const ast::Expr*, TyPtr>& exprTypes() const {
             return exprTypes_;
         }
+        const std::unordered_map<std::string, ConstValue>& constValues() const {
+            return constValues_;
+        }
     private:
         // 每个正在检查的循环一个上下文，栈顶是最近的可跳转目标
         struct LoopCtx {
@@ -41,6 +44,7 @@ namespace rx::sema {
         std::vector<LoopCtx> loops; // 循环上下文栈，栈顶是最近的可跳转目标
         ConstEval constEval_; // 常量求值器
         std::unordered_map<const ast::Expr*, TyPtr> exprTypes_; // 每个表达式 ->  推导出的语义类型
+        std::unordered_map<std::string, ConstValue> constValues_; // 已经求值过的常量：key 是 "NAME" 或 "Type::NAME"
 
         // 容器/方法辅助
         TyPtr unref(const TyPtr& t); // 去掉所有引用层
