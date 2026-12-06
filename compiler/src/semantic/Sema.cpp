@@ -435,6 +435,10 @@ namespace rx::sema {
         }
         if (auto* l = dynamic_cast<const ast::LetStmt*>(s)) {
             TyPtr declared = l->type ? resolveType(l->type.get()) : nullptr;
+            // 缓存显式声明类型，IR 阶段用它做引用/Box coercion。
+            if (l->type && declared) {
+                resolvedTypes_[l->type.get()] = declared;
+            }
             TyPtr init = l->init ? checkExpr(l->init.get(), declared) : tyUnit();
             bool sharedTarget = declared && declared->kind == Ty::Kind::Ref &&
                                 !declared->refMut;

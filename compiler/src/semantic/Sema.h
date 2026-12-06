@@ -26,6 +26,12 @@ namespace rx::sema {
         const std::unordered_map<std::string, ConstValue>& constValues() const {
             return constValues_;
         }
+        // IR 阶段复用 Sema 已经解析过的显式类型（例如 let 的类型标注）
+        TyPtr resolvedType(const ast::Type* t) const {
+            auto it = resolvedTypes_.find(t);
+            return it == resolvedTypes_.end() ? nullptr : it->second;
+        }
+
     private:
         // 每个正在检查的循环一个上下文，栈顶是最近的可跳转目标
         struct LoopCtx {
@@ -45,6 +51,7 @@ namespace rx::sema {
         ConstEval constEval_; // 常量求值器
         std::unordered_map<const ast::Expr*, TyPtr> exprTypes_; // 每个表达式 ->  推导出的语义类型
         std::unordered_map<std::string, ConstValue> constValues_; // 已经求值过的常量：key 是 "NAME" 或 "Type::NAME"
+        std::unordered_map<const ast::Type*, TyPtr> resolvedTypes_; // 已经解析过的显式类型
 
         // 容器/方法辅助
         TyPtr unref(const TyPtr& t); // 去掉所有引用层

@@ -9,7 +9,8 @@
 #include "AstBuilder.h"
 #include "ast/AstDump.h"
 #include "semantic/Sema.h"
-#include "IR/irgen.h"
+#include "mir/MirGen.h"
+#include "mir/LlvmEmitter.h"
 
 namespace {
 
@@ -21,7 +22,7 @@ namespace {
     };
 
     void printUsage() {
-        std::cerr << "usage: rxcc [--stage ast|semantic|ir] [--dump-ast] [-o <file>] <source.rx>\n";
+        std::cerr << "usage: rxcc [--stage ast|semantic|ir|mir] [--dump-ast] [-o <file>] <source.rx>\n";
     }
 
     bool parseArguments(int argc, char** argv, Options& opt) {
@@ -59,7 +60,8 @@ int main(int argc, char** argv) {
         printUsage();
         return 1;
     }
-    if (opt.stage != "ast" && opt.stage != "semantic" && opt.stage != "ir") {
+    if (opt.stage != "ast" && opt.stage != "semantic" &&
+        opt.stage != "ir" && opt.stage != "mir") {
         std::cerr << "unknown stage: " << opt.stage << "\n";
         return 1;
     }
@@ -82,7 +84,7 @@ int main(int argc, char** argv) {
     // 词法错误（非法 token）和语法错误都要检查。
     if (lexer.getNumberOfSyntaxErrors() != 0 || parser.getNumberOfSyntaxErrors() != 0) {
         std::cerr << "syntax error in " << opt.input << "\n";
-        return (semanticStage || opt.stage == "ir") ? 1 : 2;
+        return (semanticStage || opt.stage == "ir" || opt.stage == "mir") ? 1 : 2;
     }
 
     rx::AstBuilder builder(parser);
@@ -97,13 +99,16 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (opt.stage == "ir") {
-        // IR 前先跑语义，避免为非法程序生成 IR
+    if (opt.stage == "ir" || opt.stage == "mir") {
+        // IR 阶段：AST -> Sema -> MIR -> LLVM 文本。
         rx::sema::Sema sema(crate);
         if (!sema.run()) {
             sema.diagnostics().report(std::cerr);
             return 1;
         }
+
+        rx::mirgen::MirGen gen(sema);
+        auto module = gen.emit(crate);
 
         if (!opt.output.empty()) {
             std::ofstream out(opt.output);
@@ -111,11 +116,11 @@ int main(int argc, char** argv) {
                 std::cerr << "cannot write " << opt.output << "\n";
                 return 1;
             }
-            rx::ir::IrGen gen(out, sema);
-            gen.emitCrate(crate);
+            rx::mir::LlvmEmitter emitter(out);
+            emitter.emitModule(module);
         } else {
-            rx::ir::IrGen gen(std::cout, sema);
-            gen.emitCrate(crate);
+            rx::mir::LlvmEmitter emitter(std::cout);
+            emitter.emitModule(module);
         }
         return 0;
     }
