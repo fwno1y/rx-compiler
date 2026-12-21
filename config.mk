@@ -12,10 +12,7 @@ SEMANTIC = ./compiler/build/rxcc --stage semantic {source}
 IR = ./compiler/build/rxcc --stage ir {source} -o {output}
 
 # Required for codegen/optimization tests: write RV32IM assembly to {output} (.s).
-CODEGEN = RUST_MIN_STACK=16777216 RX_SOURCE={source} $(REFERENCE_RUSTC) --crate-type=staticlib \
-    --emit=asm={output},link={output}.a -C opt-level=2 -C lto=fat \
-    -C llvm-args=-riscv-no-aliases crates/rx/src/entry.rs && \
-    $(PYTHON) scripts/strip_asm_debug.py {output}
+CODEGEN = ./compiler/build/rxcc --stage codegen {source} -o {output}
 
 # Required alongside IR/CODEGEN: run the assembly with the BUILD runtime in REIMU.
 RUN = xmake run -P vendor/REIMU reimu --memory=256M --stack=1M \

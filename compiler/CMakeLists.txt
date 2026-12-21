@@ -15,7 +15,15 @@ set(GENERATED
         ${GEN_DIR}/RxLexer.cpp ${GEN_DIR}/RxLexer.h
         ${GEN_DIR}/RxParser.cpp ${GEN_DIR}/RxParser.h
         ${GEN_DIR}/RxParserBaseVisitor.cpp ${GEN_DIR}/RxParserBaseVisitor.h
-        ${GEN_DIR}/RxParserVisitor.cpp ${GEN_DIR}/RxParserVisitor.h)
+        ${GEN_DIR}/RxParserVisitor.cpp ${GEN_DIR}/RxParserVisitor.h
+        src/codegen/Target.h
+        src/codegen/Target.cpp
+        src/codegen/AsmEmitter.h
+        src/codegen/AsmEmitter.cpp
+        src/codegen/MirLowering.h
+        src/codegen/MirLowering.cpp
+        src/codegen/CodeGen.h
+        src/codegen/CodeGen.cpp)
 
 add_executable(rxcc
         src/main.cpp
@@ -28,6 +36,10 @@ add_executable(rxcc
         src/mir/Mir.cpp
         src/mir/MirGen.cpp
         src/mir/LlvmEmitter.cpp
+        src/codegen/CodeGen.cpp
+        src/codegen/MirLowering.cpp
+        src/codegen/AsmEmitter.cpp
+        src/codegen/Target.cpp
         ${GENERATED})
 
 target_include_directories(rxcc PRIVATE ${GEN_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
